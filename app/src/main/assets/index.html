@@ -105,6 +105,8 @@ ol.rules li{margin-bottom:3px}
 "use strict";
 /* ================= storage ================= */
 var MEM={};
+/* set by the Android app before this script runs; false in a browser */
+var APP=!!window.isAndroidApp;
 function save(k,v){try{localStorage.setItem(k,JSON.stringify(v));}catch(e){MEM[k]=v;}}
 function load(k,d){try{var r=localStorage.getItem(k);if(r!==null&&r!==undefined)return JSON.parse(r);}catch(e){}return (k in MEM)?MEM[k]:d;}
 var K={reg:"bmt_reg",nid:"bmt_nid",ses:"bmt_ses",set:"bmt_set"};
@@ -278,39 +280,7 @@ function pickMatch(pool,st,maxDiff,relax){
   var g=groups[keys[Math.floor(Math.random()*keys.length)]];
   return g[Math.floor(Math.random()*g.length)];
 }
-function shapeKey(A,B){
-  var t1=(A[0].skill<A[1].skill?A[0].skill+"+"+A[1].skill:A[1].skill+"+"+A[0].skill);
-  var t2=(B[0].skill<B[1].skill?B[0].skill+"+"+B[1].skill:B[1].skill+"+"+B[0].skill);
-  return t1<t2?t1+"|"+t2:t2+"|"+t1;
-}
-function pickMatch(pool,st,maxDiff,relax){
-  var n=pool.length,cands=[],best=Infinity,i,j,k,l,s;
-  for(i=0;i<n-3;i++)for(j=i+1;j<n-2;j++)for(k=j+1;k<n-1;k++)for(l=k+1;l<n;l++){
-    var q=[pool[i],pool[j],pool[k],pool[l]];
-    var sp=[[[q[0],q[1]],[q[2],q[3]]],[[q[0],q[2]],[q[1],q[3]]],[[q[0],q[3]],[q[1],q[2]]]];
-    for(s=0;s<3;s++){
-      var A=sp[s][0],B=sp[s][1];
-      if(Math.abs(A[0].skill+A[1].skill-B[0].skill-B[1].skill)>maxDiff) continue;
-      if(!matchOK(A,B,relax)) continue;
-      var sc=matchScore(A,B,st);
-      if(sc<best)best=sc;
-      cands.push({A:A,B:B,sc:sc});
-    }
-  }
-  if(!cands.length) return null;
-  /* group the near-best candidates by team shape, pick a shape at random,
-     then a match at random inside it — so 5+5 v 5+5 and 5+4 v 5+4 are
-     equally likely even though far more 5+4 combinations exist */
-  var groups={},keys=[];
-  for(i=0;i<cands.length;i++){
-    if(cands[i].sc>best+2) continue;
-    var key=shapeKey(cands[i].A,cands[i].B);
-    if(!groups[key]){groups[key]=[];keys.push(key);}
-    groups[key].push(cands[i]);
-  }
-  var g=groups[keys[Math.floor(Math.random()*keys.length)]];
-  return g[Math.floor(Math.random()*g.length)];
-}function buildRound(avail,st,maxDiff,need,relax,deadline){
+function buildRound(avail,st,maxDiff,need,relax,deadline){
   for(var att=0;att<12;att++){
     if(Date.now()>deadline) return null;
     var used={},out=[],ok=true;
@@ -324,7 +294,51 @@ function pickMatch(pool,st,maxDiff,relax){
     }
     if(ok) return out;
   }
-  return null;
+  /* the quick random fill failed: search every filling before this step gives up */
+  return searchRound(avail,st,maxDiff,need,relax,deadline);
+}
+/* Complete search for one round at the given step. Every playing player goes into a
+   match that passes the step's rules, the skill cap and P5 (never seen before).
+   Takes the first unplaced player, tries the matches that contain them best-score
+   first (with a little randomness), and backtracks. Bounded by a work budget and
+   the round deadline, so a step with no legal filling is abandoned quickly. */
+function searchRound(avail,st,maxDiff,need,relax,deadline){
+  var budget=25000,used={},out=[],order=shuffle(avail.slice());
+  function options(p,rem){
+    var list=[],i,j,k,s;
+    for(i=0;i<rem.length-2;i++)for(j=i+1;j<rem.length-1;j++)for(k=j+1;k<rem.length;k++){
+      var q=[p,rem[i],rem[j],rem[k]];
+      var sp=[[[q[0],q[1]],[q[2],q[3]]],[[q[0],q[2]],[q[1],q[3]]],[[q[0],q[3]],[q[1],q[2]]]];
+      for(s=0;s<3;s++){
+        if(--budget<0) return null;
+        var A=sp[s][0],B=sp[s][1];
+        if(Math.abs(A[0].skill+A[1].skill-B[0].skill-B[1].skill)>maxDiff) continue;
+        if(!matchOK(A,B,relax)) continue;
+        if(st.seen[matchKey(A,B)]) continue;
+        list.push({A:A,B:B,sc:matchScore(A,B,st)+Math.random()*3});
+      }
+    }
+    list.sort(function(a,b){return a.sc-b.sc;});
+    return list;
+  }
+  function mark(c,v){used[c.A[0].id]=v;used[c.A[1].id]=v;used[c.B[0].id]=v;used[c.B[1].id]=v;}
+  function fill(m){
+    if(m===need) return true;
+    if(budget<0||Date.now()>deadline) return false;
+    var p=null,rem=[],i;
+    for(i=0;i<order.length;i++){ if(used[order[i].id]) continue; if(!p) p=order[i]; else rem.push(order[i]); }
+    if(!p) return false;
+    var list=options(p,rem);
+    if(!list) return false;
+    for(i=0;i<list.length;i++){
+      mark(list[i],1); out.push(list[i]);
+      if(fill(m+1)) return true;
+      out.pop(); mark(list[i],0);
+      if(budget<0) return false;
+    }
+    return false;
+  }
+  return fill(0)?out:null;
 }
 /* strict fair rotation only — this is what guarantees equal games */
 function pickSit(players,st,count){
@@ -448,7 +462,7 @@ var TESTS=[
   {a:[5,3],b:[5,2],want:true,why:"5+low vs 5+low (swapped)"},
   {a:[5,2],b:[5,2],want:true,why:"5+low vs 5+low"},
   {a:[5,3],b:[5,3],want:true,why:"5+low vs 5+low"},
-  {a:[5,4],b:[4,4],want:true,why:"5+4 is a normal team"},
+  {a:[5,4],b:[4,4],want:false,why:"P4 5+4 v 4+4 only from step 1"},
   {a:[5,4],b:[5,4],want:true,why:"5+4 is a normal team"},
   {a:[4,4],b:[4,3],want:true,why:"Totals differ by 1"},
   {a:[4,4],b:[4,4],want:true,why:"Equal totals"},
@@ -635,26 +649,30 @@ function vSessions(){
   var lastB=load("bmt_bk",0), hasData=S.sessions.length>0, bs;
   if(!lastB){
     bs=hasData
-      ? {c:"bad",t:"\u26d4 Never backed up. Your "+S.sessions.length+" session(s) exist only in this browser."}
+      ? {c:"bad",t:"\u26d4 Never backed up. Your "+S.sessions.length+" session(s) exist only in this "+(APP?"app":"browser")+"."}
       : {c:"info",t:"No backup yet."};
   }else{
     var days=Math.floor((Date.now()-lastB)/86400000);
     var when=(days===0?"today":days===1?"yesterday":days+" days ago");
     var on=new Date(lastB).toLocaleDateString();
-    if(days>=7) bs={c:"bad",t:"\u26a0\ufe0f Last backup "+when+" ("+on+"). iPhone Safari can clear a site\u2019s data after about a week unused \u2014 export now."};
+    if(days>=7) bs={c:"bad",t:"\u26a0\ufe0f Last backup "+when+" ("+on+"). "+(APP?"Uninstalling the app or clearing its storage erases everything \u2014 export now.":"iPhone Safari can clear a site\u2019s data after about a week unused \u2014 export now.")};
     else if(days>=3) bs={c:"warn",t:"Last backup "+when+" ("+on+")."};
     else bs={c:"ok",t:"\u2705 Last backup "+when+"."};
   }
   var h='<div class="card"><h2>\ud83d\udcc2 Backup &amp; restore</h2>'+
     '<div class="note '+bs.c+'" style="margin-top:0;margin-bottom:9px">'+bs.t+'</div>'+
-    '<div class="mut" style="margin-bottom:9px">Save all players, sessions and scores to a file you can re-import later. Add this page to your Home Screen and launch it from there \u2014 Home Screen apps are exempt from Safari\u2019s automatic data clearing.</div>'+
+    '<div class="mut" style="margin-bottom:9px">Save all players, sessions and scores to a file you can re-import later. '+(APP
+      ? 'Backups go to your Downloads folder. Share a copy to Drive, email or WhatsApp too, so it survives losing or resetting the phone.'
+      : 'Add this page to your Home Screen and launch it from there \u2014 Home Screen apps are exempt from Safari\u2019s automatic data clearing.')+'</div>'+
     '<div class="row"><button class="bsm" style="width:100%" data-a="export">\u2b07\ufe0f Export data</button>'+
     '<label class="bsm gy" style="width:100%;text-align:center;display:block">\u2b06\ufe0f Import data'+
     '<input type="file" accept="application/json,.json,text/plain,.txt" data-i="import" style="display:none"></label></div>';
   if(S.ui.exportUrl) h+='<div class="note info"><div style="font-weight:600">Backup ready</div>'+
     '<div class="mut" style="margin:3px 0 7px">'+esc(S.ui.exportInfo||"")+'</div>'+
-    '<a class="btn" style="text-decoration:none" href="'+S.ui.exportUrl+'" download="badminton-'+new Date().toISOString().slice(0,10)+'.json">\ud83d\udce5 Tap to download</a>'+
-    '<div class="mut" style="margin-top:6px">iPhone: tap \u2192 Share \u2192 Save to Files. If it opens as text instead, use Share \u2192 Save to Files from that page.</div>'+
+    '<a class="btn" style="text-decoration:none" href="'+S.ui.exportUrl+'" download="badminton-'+new Date().toISOString().slice(0,10)+'.json">\ud83d\udce5 '+(APP?'Save to Downloads':'Tap to download')+'</a>'+
+    '<div class="mut" style="margin-top:6px">'+(APP
+      ? 'Saves to Downloads, then offers Share so you can send a copy to Drive, email or WhatsApp.'
+      : 'iPhone: tap \u2192 Share \u2192 Save to Files. If it opens as text instead, use Share \u2192 Save to Files from that page.')+'</div>'+
     '<button class="bsm gy" style="margin-top:6px" data-a="dismissexp">Dismiss</button></div>';
   h+='</div><div class="card" style="display:flex;align-items:center;justify-content:space-between">'+
      '<b style="font-size:15px">Sessions ('+S.sessions.length+')</b>'+
